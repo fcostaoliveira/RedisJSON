@@ -34,6 +34,22 @@ pub enum UpdateInfo {
     AUI(AddUpdateInfo),
 }
 
+/// What [`WriteHolder::set_value_steps`] or [`WriteHolder::merge_value_steps`] did.
+pub enum OneWalkWrite<O> {
+    /// The document was not changed: no node matched, or (SET) a match's concrete path
+    /// is one the two-phase write treats specially. The value comes back for that path.
+    Fallback(O),
+    /// The value was written at every match, in match order.
+    Applied {
+        /// At least one match was changed.
+        any_updated: bool,
+        /// Every match was changed.
+        all_updated: bool,
+        /// MERGE only: the error that stopped the walk; earlier matches keep their change.
+        error: Option<RedisError>,
+    },
+}
+
 /// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.
 #[derive(Debug, Clone, Copy)]
 pub enum NumOp {
@@ -112,6 +128,16 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
         num: &str,
         op: NumOp,
     ) -> RedisResult<Vec<Option<Number>>>;
+
+    /// [`WriteHolder::set_value`] on every match. A match that cannot take the value
+    /// (too deep) is left unchanged, as `set_value` leaves it. Falls back, without
+    /// changing anything, when nothing matches or when a `*` reaches an object member
+    /// whose key holds a comma (the two-phase write orders and prunes concrete paths by
+    /// their comma-joined form).
+    fn set_value_steps(&mut self, steps: &[WriteStep<'_>], v: O) -> RedisResult<OneWalkWrite<O>>;
+    /// [`WriteHolder::merge_value`] on every match. Falls back, without changing
+    /// anything, when nothing matches.
+    fn merge_value_steps(&mut self, steps: &[WriteStep<'_>], v: O) -> RedisResult<OneWalkWrite<O>>;
 
     fn notify_keyspace_event(&mut self, ctx: &Context, command: &str) -> RedisResult<()>;
 }

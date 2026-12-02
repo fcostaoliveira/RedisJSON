@@ -16,8 +16,8 @@ use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager, NumOp, ReadHolder,
-    UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager, NumOp, OneWalkWrite,
+    ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
@@ -625,7 +625,7 @@ pub fn json_set_command_impl<M: Manager>(
     let val = manager.from_str(value, format, true, fpha_type)?;
 
     match (current, set_option) {
-        (Some(doc), op) => {
+        (Some(_), op) => {
             if path == JSON_ROOT_PATH {
                 if op != SetOptions::NotExists {
                     redis_key.set_value(vec![], val)?;
@@ -636,7 +636,38 @@ pub fn json_set_command_impl<M: Manager>(
                     Ok(RedisValue::Null)
                 }
             } else {
-                let query = compile(path.get_path())?;
+                let mut query = compile(path.get_path())?;
+                // NX only ever adds, and creation needs the two-phase write.
+                let one_walk = if op == SetOptions::NotExists || auto_create_enabled() {
+                    None
+                } else {
+                    query.write_steps()
+                };
+                let val = match one_walk {
+                    // Every match at one depth: set it where the walk finds it.
+                    Some(steps) => match redis_key.set_value_steps(&steps, val)? {
+                        OneWalkWrite::Applied {
+                            any_updated,
+                            all_updated,
+                            ..
+                        } => {
+                            if any_updated {
+                                redis_key.notify_keyspace_event(ctx, "json.set")?;
+                                manager.apply_changes(ctx);
+                            }
+                            return if all_updated {
+                                REDIS_OK
+                            } else {
+                                Ok(RedisValue::Null)
+                            };
+                        }
+                        OneWalkWrite::Fallback(val) => val,
+                    },
+                    None => val,
+                };
+                let doc = redis_key
+                    .get_value()?
+                    .ok_or_else(RedisError::nonexistent_key)?;
                 let PreparedSet {
                     updates: update_info,
                     additions,
@@ -795,14 +826,48 @@ pub fn json_merge_command_impl<M: Manager>(
     let val = manager.from_str(value, format, true, None)?;
 
     match current {
-        Some(doc) => {
+        Some(_) => {
             if path == JSON_ROOT_PATH {
                 redis_key.merge_value(Vec::new(), val)?;
                 redis_key.notify_keyspace_event(ctx, "json.merge")?;
                 manager.apply_changes(ctx);
                 REDIS_OK
             } else {
-                let query = compile(path.get_path())?;
+                let mut query = compile(path.get_path())?;
+                let one_walk = if auto_create_enabled() {
+                    None
+                } else {
+                    query.write_steps()
+                };
+                let val = match one_walk {
+                    // Every match at one depth: merge into it where the walk finds it.
+                    Some(steps) => match redis_key.merge_value_steps(&steps, val)? {
+                        OneWalkWrite::Applied {
+                            any_updated, error, ..
+                        } => {
+                            // An error stops the walk after earlier matches changed the
+                            // key. Finalize those writes before returning it.
+                            if any_updated {
+                                let notified = redis_key.notify_keyspace_event(ctx, "json.merge");
+                                manager.apply_changes(ctx);
+                                notified?;
+                            }
+                            if let Some(error) = error {
+                                return Err(error);
+                            }
+                            return if any_updated {
+                                REDIS_OK
+                            } else {
+                                Ok(RedisValue::Null)
+                            };
+                        }
+                        OneWalkWrite::Fallback(val) => val,
+                    },
+                    None => val,
+                };
+                let doc = redis_key
+                    .get_value()?
+                    .ok_or_else(RedisError::nonexistent_key)?;
                 // Creation runs alongside the updates, not instead of them: a
                 // multi-target path can match some places and miss others.
                 let PreparedSet {

@@ -9,7 +9,7 @@
 
 use crate::manager::{
     err_bson_trailing_bytes, err_invalid_path, err_json, err_recursion_limit_exceeded, Manager,
-    NumOp, ReadHolder, WriteHolder,
+    NumOp, OneWalkWrite, ReadHolder, WriteHolder,
 };
 use crate::number::number_op_result;
 use crate::redisjson::normalize_arr_start_index;
@@ -157,6 +157,40 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
         .is_some()
 }
 
+/// What a one-walk write does at the nodes its steps select (see [`visit_steps_mut`]).
+trait MatchVisitor {
+    type Break;
+    /// Called before the walk enters an object member that `*` selects.
+    #[inline]
+    fn member(&mut self, _key: &str) -> ControlFlow<Self::Break> {
+        ControlFlow::Continue(())
+    }
+    /// Called at each match, in match order; `depth` is the match's depth.
+    fn visit(&mut self, target: PathValue<'_, '_>, depth: usize) -> ControlFlow<Self::Break>;
+}
+
+/// A closure as a [`MatchVisitor`] that stops at the first error.
+struct EachMatch<F>(F);
+
+/// [`EachMatch`] of `f`, with the closure's signature spelled out for inference.
+const fn each_match<F>(f: F) -> EachMatch<F>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
+{
+    EachMatch(f)
+}
+
+impl<F> MatchVisitor for EachMatch<F>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
+{
+    type Break = RedisError;
+    #[inline]
+    fn visit(&mut self, target: PathValue<'_, '_>, depth: usize) -> ControlFlow<RedisError> {
+        (self.0)(target, depth)
+    }
+}
+
 /// Visit every node `steps` selects below `node`, in match order, with mutable access.
 /// `depth` is the depth of `node`. Mirrors `calc_ir` / `calc_static` for the segments a
 /// [`WriteStep`] can hold; a typed-array element is visited as its `PathValue` variant,
@@ -166,18 +200,15 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
 /// a static path costs no call per segment; the walk fans out only at a step that can
 /// select several nodes.
 #[inline]
-fn visit_steps_mut<F>(
+fn visit_steps_mut<V: MatchVisitor>(
     mut node: &mut IValue,
     mut steps: &[WriteStep<'_>],
     mut depth: usize,
-    visit: &mut F,
-) -> ControlFlow<RedisError>
-where
-    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
-{
+    visit: &mut V,
+) -> ControlFlow<V::Break> {
     loop {
         match steps {
-            [] => return visit(PathValue::IValue(node), depth),
+            [] => return visit.visit(PathValue::IValue(node), depth),
             [WriteStep::Key(key), rest @ ..] => {
                 match node.as_object_mut().and_then(|obj| obj.get_mut(*key)) {
                     Some(child) => node = child,
@@ -193,7 +224,9 @@ where
                 let i = WriteStep::abs_index(*index, arr.len() as usize);
                 if rest.is_empty() {
                     return PathValue::get_from_array(arr, i)
-                        .map_or(ControlFlow::Continue(()), |target| visit(target, depth + 1));
+                        .map_or(ControlFlow::Continue(()), |target| {
+                            visit.visit(target, depth + 1)
+                        });
                 }
                 // A typed-array element is a number: no further segment selects anything below it.
                 match arr.get_mut(i) {
@@ -209,17 +242,14 @@ where
 }
 
 /// [`visit_steps_mut`] at a step that can select several nodes.
-fn visit_fan_out_mut<F>(
+fn visit_fan_out_mut<V: MatchVisitor>(
     node: &mut IValue,
     steps: &[WriteStep<'_>],
     depth: usize,
-    visit: &mut F,
-) -> ControlFlow<RedisError>
-where
-    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
-{
+    visit: &mut V,
+) -> ControlFlow<V::Break> {
     let Some((step, rest)) = steps.split_first() else {
-        return visit(PathValue::IValue(node), depth);
+        return visit.visit(PathValue::IValue(node), depth);
     };
     match *step {
         WriteStep::Key(key) => {
@@ -238,7 +268,8 @@ where
         }
         WriteStep::All => match node.destructure_mut() {
             DestructuredMut::Object(obj) => {
-                for (_, child) in obj.iter_mut() {
+                for (key, child) in obj.iter_mut() {
+                    visit.member(key.as_str())?;
                     visit_steps_mut(child, rest, depth + 1, visit)?;
                 }
             }
@@ -270,19 +301,17 @@ where
 }
 
 /// Element `i` of `arr` (none if out of range); `depth` is the element's depth.
-fn visit_element_mut<F>(
+fn visit_element_mut<V: MatchVisitor>(
     arr: &mut IArray,
     i: usize,
     rest: &[WriteStep<'_>],
     depth: usize,
-    visit: &mut F,
-) -> ControlFlow<RedisError>
-where
-    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
-{
+    visit: &mut V,
+) -> ControlFlow<V::Break> {
     if rest.is_empty() {
-        return PathValue::get_from_array(arr, i)
-            .map_or(ControlFlow::Continue(()), |target| visit(target, depth));
+        return PathValue::get_from_array(arr, i).map_or(ControlFlow::Continue(()), |target| {
+            visit.visit(target, depth)
+        });
     }
     // A typed-array element is a number: no further segment selects anything below it.
     match arr.get_mut(i) {
@@ -306,17 +335,198 @@ where
         root,
         steps,
         0,
-        &mut |target, depth| match op(target, depth) {
+        &mut each_match(|target, depth| match op(target, depth) {
             Ok(r) => {
                 res.push(r);
                 ControlFlow::Continue(())
             }
             Err(e) => ControlFlow::Break(e),
-        },
+        }),
     );
     match flow {
         ControlFlow::Continue(()) => Ok(res),
         ControlFlow::Break(e) => Err(e),
+    }
+}
+
+/// Whether a one-walk write of `steps` can match at most one node.
+fn single_target(steps: &[WriteStep<'_>]) -> bool {
+    steps
+        .iter()
+        .all(|step| matches!(step, WriteStep::Key(_) | WriteStep::Indexes([_])))
+}
+
+/// Whether a key written in `steps` holds a comma (see [`WriteHolder::set_value_steps`]).
+fn has_comma_key(steps: &[WriteStep<'_>]) -> bool {
+    steps.iter().any(|step| match step {
+        WriteStep::Key(key) => key.contains(','),
+        WriteStep::Keys(keys) => keys.iter().any(|key| key.contains(',')),
+        _ => false,
+    })
+}
+
+/// Hands out the value a SET or MERGE writes at each match: a copy per match, or the
+/// value itself when the path can match only one node.
+struct WriteValue {
+    value: Option<IValue>,
+    single: bool,
+}
+
+impl WriteValue {
+    fn next(&mut self) -> IValue {
+        if self.single {
+            self.value.take().unwrap_or(IValue::NULL)
+        } else {
+            self.value.clone().unwrap_or(IValue::NULL)
+        }
+    }
+}
+
+/// SET in one walk: the value at every match, unless a `*` reaches a member whose key
+/// holds a comma, which stops the walk before anything is changed below that member.
+struct SetMatches {
+    value: WriteValue,
+    patch_depth: usize,
+    matched: usize,
+    updated: usize,
+}
+
+/// The walk reached an object member whose key holds a comma.
+struct CommaKey;
+
+impl MatchVisitor for SetMatches {
+    type Break = CommaKey;
+
+    #[inline]
+    fn member(&mut self, key: &str) -> ControlFlow<CommaKey> {
+        if key.contains(',') {
+            ControlFlow::Break(CommaKey)
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn visit(&mut self, target: PathValue<'_, '_>, depth: usize) -> ControlFlow<CommaKey> {
+        self.matched += 1;
+        if set_at(target, depth, self.patch_depth, &mut self.value) {
+            self.updated += 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// SET on one match (what [`WriteHolder::set_value`] does at the end of its path):
+/// whether the match was changed.
+fn set_at(target: PathValue<'_, '_>, depth: usize, patch_depth: usize, v: &mut WriteValue) -> bool {
+    if depth + patch_depth >= MAX_DEPTH {
+        return false;
+    }
+    match target {
+        PathValue::IValue(val) => {
+            *val = v.next();
+            true
+        }
+        PathValue::I8(arr, index)
+        | PathValue::U8(arr, index)
+        | PathValue::I16(arr, index)
+        | PathValue::U16(arr, index)
+        | PathValue::F16(arr, index)
+        | PathValue::BF16(arr, index)
+        | PathValue::I32(arr, index)
+        | PathValue::U32(arr, index)
+        | PathValue::F32(arr, index)
+        | PathValue::I64(arr, index)
+        | PathValue::U64(arr, index)
+        | PathValue::F64(arr, index) => {
+            arr.remove(index).is_some() && arr.insert(index, v.next()).is_ok()
+        }
+    }
+}
+
+/// MERGE on one match (what [`WriteHolder::merge_value`] does at the end of its path):
+/// whether the match was changed.
+fn merge_at(target: PathValue<'_, '_>, depth: usize, v: &mut WriteValue) -> RedisResult<bool> {
+    let PathValue::IValue(current) = target else {
+        return Err(crate::manager::err_bad_object());
+    };
+    let patch = v.next();
+    if can_merge(current, &patch, depth) {
+        merge(current, patch);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// [`WriteHolder::set_value_steps`] below `root`, for non-empty `steps` without a comma key.
+fn set_steps(root: &mut IValue, steps: &[WriteStep<'_>], v: IValue) -> OneWalkWrite<IValue> {
+    let mut set = SetMatches {
+        patch_depth: v.calculate_value_depth(),
+        value: WriteValue {
+            value: Some(v),
+            single: single_target(steps),
+        },
+        matched: 0,
+        updated: 0,
+    };
+    let stopped = visit_steps_mut(root, steps, 0, &mut set).is_break();
+    let SetMatches {
+        value,
+        matched,
+        updated,
+        ..
+    } = set;
+    if stopped || matched == 0 {
+        // Nothing was written below the comma key (and nothing at all when nothing
+        // matched). The two-phase write evaluates the same matches again, since a SET
+        // at one depth changes nothing above it, and sets the ones already set to the
+        // same value again. The value is still held: a single-target path takes it
+        // only at its one match, and has no `*` to stop at.
+        if let Some(v) = value.value {
+            return OneWalkWrite::Fallback(v);
+        }
+    }
+    OneWalkWrite::Applied {
+        any_updated: updated > 0,
+        all_updated: updated == matched,
+        error: None,
+    }
+}
+
+/// [`WriteHolder::merge_value_steps`] below `root`, for non-empty `steps`.
+fn merge_steps(root: &mut IValue, steps: &[WriteStep<'_>], v: IValue) -> OneWalkWrite<IValue> {
+    let mut value = WriteValue {
+        value: Some(v),
+        single: single_target(steps),
+    };
+    let (mut matched, mut updated) = (0_usize, 0_usize);
+    let flow = visit_steps_mut(
+        root,
+        steps,
+        0,
+        &mut each_match(|target, depth| {
+            matched += 1;
+            match merge_at(target, depth, &mut value) {
+                Ok(changed) => {
+                    updated += usize::from(changed);
+                    ControlFlow::Continue(())
+                }
+                Err(e) => ControlFlow::Break(e),
+            }
+        }),
+    );
+    if matched == 0 {
+        if let Some(v) = value.value {
+            return OneWalkWrite::Fallback(v);
+        }
+    }
+    OneWalkWrite::Applied {
+        any_updated: updated > 0,
+        all_updated: updated == matched,
+        error: match flow {
+            ControlFlow::Continue(()) => None,
+            ControlFlow::Break(e) => Some(e),
+        },
     }
 }
 
@@ -951,6 +1161,30 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         }
     }
 
+    fn set_value_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        v: IValue,
+    ) -> RedisResult<OneWalkWrite<IValue>> {
+        if steps.is_empty() || has_comma_key(steps) {
+            return Ok(OneWalkWrite::Fallback(v));
+        }
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        Ok(set_steps(root, steps, v))
+    }
+
+    fn merge_value_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        v: IValue,
+    ) -> RedisResult<OneWalkWrite<IValue>> {
+        if steps.is_empty() {
+            return Ok(OneWalkWrite::Fallback(v));
+        }
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        Ok(merge_steps(root, steps, v))
+    }
+
     fn clear(&mut self, path: Vec<String>) -> RedisResult<usize> {
         self.do_op(path, |v, _depth| {
             let PathValue::IValue(v) = v else {
@@ -1321,6 +1555,186 @@ mod tests {
                     path,
                     |t| matches!(t, SelectValueType::Long | SelectValueType::Double),
                     |v, _| num_op_at(v, &operand, int, float).and_then(NumOpResult::into_number),
+                );
+            }
+        }
+    }
+
+    const SET_PATHS: &[&str] = &[
+        "$.c.*",
+        "$.c['a','a,b']",
+        "$.c['a,b']",
+        "$.*.a",
+        "$.t[0]",
+        "$.t[-1]",
+        "$.t[1:3]",
+        "$.f[*]",
+        "$.items[2].extra",
+        "$.items[*].qty",
+        "$.items[*].extra[0]",
+        "$.items[*].extra[*]",
+        "$.items[*]",
+        "$.o.*",
+        "$.o.y[0]",
+    ];
+
+    const SET_VALUES: &[&str] = &[
+        "5",
+        "300",
+        "1.5",
+        "-7",
+        r#""s""#,
+        "null",
+        "[1,2]",
+        r#"{"k":{"z":1},"x":null}"#,
+        r#"{"name":null,"qty":4}"#,
+    ];
+
+    /// The SET of `v` at each concrete path, in `set_value`'s order, as the two-phase
+    /// write applies it: `None` when nothing matches, else whether any and every target
+    /// was changed.
+    fn two_phase_set(doc: &mut IValue, path: &str, v: &IValue) -> Option<(bool, bool)> {
+        let mut paths = json_path::calc_once_paths(json_path::compile(path).unwrap(), &*doc);
+        if paths.is_empty() {
+            return None;
+        }
+        crate::commands::prepare_paths_for_updating(&mut paths);
+        let done: Vec<bool> = paths
+            .into_iter()
+            .map(|p| {
+                let mut v = v.clone();
+                update(p, doc, |val, depth| {
+                    if depth + v.calculate_value_depth() >= MAX_DEPTH {
+                        return Err(err_recursion_limit_exceeded());
+                    }
+                    match val {
+                        PathValue::IValue(val) => {
+                            *val = v.take();
+                            Ok(())
+                        }
+                        PathValue::I8(arr, i)
+                        | PathValue::U8(arr, i)
+                        | PathValue::I16(arr, i)
+                        | PathValue::U16(arr, i)
+                        | PathValue::F16(arr, i)
+                        | PathValue::BF16(arr, i)
+                        | PathValue::I32(arr, i)
+                        | PathValue::U32(arr, i)
+                        | PathValue::F32(arr, i)
+                        | PathValue::I64(arr, i)
+                        | PathValue::U64(arr, i)
+                        | PathValue::F64(arr, i) => {
+                            arr.remove(i).ok_or(RedisError::Str("index"))?;
+                            arr.insert(i, v.take())
+                                .map_err(|e| RedisError::String(e.to_string()))
+                        }
+                    }
+                })
+                .is_ok()
+            })
+            .collect();
+        Some((done.iter().any(|d| *d), done.iter().all(|d| *d)))
+    }
+
+    /// The MERGE of `v` at each concrete path, in match order, as the two-phase write
+    /// applies it: `None` when nothing matches, else whether any target was changed and
+    /// the error that stopped it.
+    fn two_phase_merge(doc: &mut IValue, path: &str, v: &IValue) -> Option<(bool, Option<String>)> {
+        let paths = json_path::calc_once_paths(json_path::compile(path).unwrap(), &*doc);
+        if paths.is_empty() {
+            return None;
+        }
+        let mut any = false;
+        for p in paths {
+            let mut v = v.clone();
+            let res = update(p, doc, |current, depth| {
+                let PathValue::IValue(current) = current else {
+                    return Err(crate::manager::err_bad_object());
+                };
+                if can_merge(current, &v, depth) {
+                    merge(current, v.take());
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            });
+            match res {
+                Ok(changed) => any |= changed,
+                Err(e) => return Some((any, Some(e.to_string()))),
+            }
+        }
+        Some((any, None))
+    }
+
+    const SET_DOC: &str = r#"{
+        "c": {"a": 1, "a,b": 2, "b": {"a": 3}},
+        "d": {"a": [4]}
+    }"#;
+
+    #[test]
+    fn one_walk_set_and_merge_match_the_two_phase_writes() {
+        let _guard = SINGLE_THREAD_TEST_MUTEX.lock().unwrap();
+        let mut doc: IValue = serde_json::from_str(ONE_WALK_DOC).unwrap();
+        let extra: IValue = serde_json::from_str(SET_DOC).unwrap();
+        for (k, v) in extra.as_object().unwrap() {
+            doc.as_object_mut()
+                .unwrap()
+                .insert(k.as_str(), v.clone())
+                .unwrap();
+        }
+        let deep = format!(
+            "{}1{}",
+            "[".repeat(MAX_DEPTH - 2),
+            "]".repeat(MAX_DEPTH - 2)
+        );
+        let values = SET_VALUES.iter().map(|v| v.to_string()).chain([deep]);
+        for value in values {
+            let v: IValue = serde_json::from_str(&value).unwrap();
+            for path in ONE_WALK_PATHS.iter().chain(SET_PATHS) {
+                // SET
+                let mut expected_doc = doc.clone();
+                let expected = two_phase_set(&mut expected_doc, path, &v);
+                let mut got_doc = doc.clone();
+                one_walk_steps(path, |steps| {
+                    let applied = if has_comma_key(steps) {
+                        OneWalkWrite::Fallback(v.clone())
+                    } else {
+                        set_steps(&mut got_doc, steps, v.clone())
+                    };
+                    let got = match applied {
+                        OneWalkWrite::Fallback(v) => two_phase_set(&mut got_doc, path, &v),
+                        OneWalkWrite::Applied {
+                            any_updated,
+                            all_updated,
+                            error,
+                        } => {
+                            assert!(error.is_none());
+                            Some((any_updated, all_updated))
+                        }
+                    };
+                    assert_eq!(expected, got, "SET {path} {value}: replies differ");
+                });
+                assert_eq!(
+                    expected_doc, got_doc,
+                    "SET {path} {value}: documents differ"
+                );
+
+                // MERGE
+                let mut expected_doc = doc.clone();
+                let expected = two_phase_merge(&mut expected_doc, path, &v);
+                let mut got_doc = doc.clone();
+                one_walk_steps(path, |steps| {
+                    let got = match merge_steps(&mut got_doc, steps, v.clone()) {
+                        OneWalkWrite::Fallback(v) => two_phase_merge(&mut got_doc, path, &v),
+                        OneWalkWrite::Applied {
+                            any_updated, error, ..
+                        } => Some((any_updated, error.map(|e| e.to_string()))),
+                    };
+                    assert_eq!(expected, got, "MERGE {path} {value}: replies differ");
+                });
+                assert_eq!(
+                    expected_doc, got_doc,
+                    "MERGE {path} {value}: documents differ"
                 );
             }
         }
